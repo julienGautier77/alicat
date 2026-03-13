@@ -21,23 +21,61 @@ class AlicatController():
     READINGS_ASSEMBLY = 107    # Pour lecture des données
     
     def __init__(self, ip_address: str):
+        import threading
         self.ip_address = ip_address
         self.driver = CIPDriver(ip_address)
         self.connected = False
-    
+        self._lock = threading.Lock()
+        self._stop_keepalive = threading.Event()
+
     def connect(self) -> bool:
         """Établit la connexion"""
         try:
             self.driver.open()
             self.connected = True
             print(f"✓ Connexion établie avec Alicat à {self.ip_address}")
+            import threading
+            self._stop_keepalive.clear()
+            threading.Thread(target=self._keepalive_loop, daemon=True).start()
             return True
         except Exception as e:
             print(f"Erreur de connexion: {e}")
             return False
-    
+
+    def _keepalive_loop(self):
+        while not self._stop_keepalive.wait(timeout=10.0):
+            if not self.connected:
+                self._try_reconnect()
+                continue
+            try:
+                with self._lock:
+                    self.driver.generic_message(
+                        service=0x10, class_code=4,
+                        instance=109, attribute=3,
+                        request_data=__import__('struct').pack('<Ii', 0, 0))
+            except Exception as e:
+                print(f"[Alicat] keepalive erreur: {e}")
+                self.connected = False
+
+    def _try_reconnect(self):
+        print(f"[Alicat] Tentative reconnexion vers {self.ip_address}...")
+        try:
+            with self._lock:
+                try:
+                    self.driver.close()
+                except Exception:
+                    pass
+                self.driver = CIPDriver(self.ip_address)
+                self.driver.open()
+                self.connected = True
+                print(f"[Alicat] Reconnexion reussie")
+        except Exception as e:
+            print(f"[Alicat] Reconnexion echouee: {e}")
+            self.connected = False
+
     def disconnect(self):
         """Ferme la connexion"""
+        self._stop_keepalive.set()
         if self.connected:
             try:
                 self.driver.close()
@@ -53,19 +91,21 @@ class AlicatController():
             return None
         
         try:
-            result = self.driver.generic_message(
-                service=0x0E,  # Get_Attribute_Single
-                class_code=4,  # Assembly Object
-                instance=instance,
-                attribute=3    # Data attribute
-            )
-            
+            with self._lock:
+                result = self.driver.generic_message(
+                    service=0x0E,  # Get_Attribute_Single
+                    class_code=4,  # Assembly Object
+                    instance=instance,
+                    attribute=3    # Data attribute
+                )
             if result and hasattr(result, 'value'):
                 return result.value
+            # Reponse vide = session morte
+            self.connected = False
             return None
-            
         except Exception as e:
             print(f"Erreur lecture assembly {instance}: {e}")
+            self.connected = False
             return None
     
     def write_assembly(self, instance: int, data: bytes) -> bool:
@@ -75,16 +115,15 @@ class AlicatController():
             return False
         
         try:
-            result = self.driver.generic_message(
-                service=0x10,  # Set_Attribute_Single
-                class_code=4,  # Assembly Object
-                instance=instance,
-                attribute=3,   # Data attribute
-                request_data=data
-            )
-            
+            with self._lock:
+                result = self.driver.generic_message(
+                    service=0x10,  # Set_Attribute_Single
+                    class_code=4,  # Assembly Object
+                    instance=instance,
+                    attribute=3,   # Data attribute
+                    request_data=data
+                )
             return result is not None
-            
         except Exception as e:
             print(f"Erreur écriture assembly {instance}: {e}")
             return False
@@ -328,6 +367,10 @@ class AlicatController():
             else:
                 print(f"  ✗ Échec définition setpoint {setpoint}")
     
+    @property
+    def is_healthy(self) -> bool:
+        return self.connected
+
     def get_device_info(self) -> Optional[Dict[str, Any]]:
         """Récupère les informations d'identité du dispositif"""
         try:
