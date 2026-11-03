@@ -142,6 +142,7 @@ class PressureGauge(QWidget):
     - Drag circulaire → émet setpoint_changed(float)
     """
     setpoint_changed = pyqtSignal(float)
+    setpoint_released = pyqtSignal(float)   # émis au relâchement du drag (envoi réel)
 
     def __init__(self, max_val: float = 80, parent=None):
         super().__init__(parent)
@@ -216,6 +217,7 @@ class PressureGauge(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             self._dragging = False
             self.setCursor(QCursor(Qt.CursorShape.OpenHandCursor))
+            self.setpoint_released.emit(self._setpoint)
 
     def _update_setpoint_from_event(self, event):
         v = self._value_from_pos(event.position().x(), event.position().y())
@@ -419,18 +421,28 @@ class ZmqServer(threading.Thread):
 # ---------------------------------------------------------------------------
 class THREADPRESSURE(QtCore.QThread):
     MEAS = pyqtSignal(float)
+    CONNECTION_STATE = pyqtSignal(bool)   # True=connecté, False=déconnecté
 
     def __init__(self, parent):
         super().__init__(parent)
         self.parent = parent
         self.stop   = False
+        self._last_state = True
 
     def run(self):
         while not self.stop:
             try:
-                self.MEAS.emit(float(self.parent.alicat.get_pressure()))
+                val = self.parent.alicat.get_pressure()
+                healthy = self.parent.alicat.is_healthy
+                self.MEAS.emit(float(val))
+                if healthy != self._last_state:
+                    self._last_state = healthy
+                    self.CONNECTION_STATE.emit(healthy)
             except Exception as e:
                 print(f"[THREADPRESSURE] {e}")
+                if self._last_state:
+                    self._last_state = False
+                    self.CONNECTION_STATE.emit(False)
             time.sleep(0.5)
 
     def stopThread(self):
@@ -753,13 +765,14 @@ class AlicatGui(QMainWindow):
         self.threadPressure = THREADPRESSURE(self)
         self.threadPressure.start()
         self.threadPressure.MEAS.connect(self._on_pressure)
+        self.threadPressure.CONNECTION_STATE.connect(self._on_connection_state)
 
         # --- ZMQ ---
         self.zmq_server = ZmqServer(self.alicat, port=self.zmq_port,
                                     ui_setpoint_cb=self._zmq_setpoint_signal.emit)
         self.zmq_server.start()
         print(f"[ZmqServer]  tcp://{self.local_ip}:{self.zmq_port}")
-
+        self.port='0000'
         self._zmq_setpoint_signal.connect(self._apply_setpoint_from_zmq)
         self.statusBar().showMessage(
             f"ZMQ  ●  tcp://{self.local_ip}:{self.zmq_port}   |   "
@@ -777,7 +790,7 @@ class AlicatGui(QMainWindow):
 
         # ── Header ──────────────────────────────────────────────────────────
         hdr = QHBoxLayout()
-        lbl_title = QLabel("ALICAT  EIP")
+        lbl_title = QLabel("ALICAT  ROSA")
         lbl_title.setStyleSheet(
             f"font-family:{MONO_FONT},monospace;font-size:15px;font-weight:bold;"
             "letter-spacing:4px;color:#e6edf3;")
@@ -905,6 +918,8 @@ class AlicatGui(QMainWindow):
         self.btnApplySP.clicked.connect(self._send_setpoint)
         # Drag sur la gauge → spinbox (sans envoyer)
         self.gauge.setpoint_changed.connect(self._on_gauge_drag)
+        # Relâchement du drag → envoi réel à l'Alicat (plus besoin du bouton Set)
+        self.gauge.setpoint_released.connect(self._on_gauge_release)
         # Bouton PID
         self.btnPid.clicked.connect(self._open_pid)
         # Bouton Plot
@@ -919,6 +934,14 @@ class AlicatGui(QMainWindow):
         self.setValueSpinBox.blockSignals(False)
         self.gauge.setSetpoint(v)   # déjà fait dans gauge mais on force la cohérence
 
+    def _on_gauge_release(self, v: float):
+        """Relâchement du drag → envoi réel du setpoint à l'Alicat."""
+        self.setValueSpinBox.blockSignals(True)
+        self.setValueSpinBox.setValue(v)
+        self.setValueSpinBox.blockSignals(False)
+        self.alicat.set_setpoint(v)
+        self.gauge.setSetpoint(v)
+
     def _send_setpoint(self):
         v = self.setValueSpinBox.value()
         self.alicat.set_setpoint(v)
@@ -928,6 +951,23 @@ class AlicatGui(QMainWindow):
         self.setValueSpinBox.setValue(value)
         self.gauge.setSetpoint(value)
         self.alicat.set_setpoint(value)
+
+    def _on_connection_state(self, connected: bool):
+        if connected:
+            self.ledLabel.setText("●  CONNECTED")
+            self.ledLabel.setStyleSheet(
+                f"font-family:{MONO_FONT},monospace;font-size:9px;"
+                "letter-spacing:2px;color:#3fb950;")
+            self.statusBar().showMessage(
+                f"ZMQ  ●  tcp://{self.local_ip}:{self.zmq_port}   |   "
+                f"Device  {self.labelSN.text()}   |   Reconnecté")
+        else:
+            self.ledLabel.setText("●  RECONNECTING…")
+            self.ledLabel.setStyleSheet(
+                f"font-family:{MONO_FONT},monospace;font-size:9px;"
+                "letter-spacing:2px;color:#f85149;")
+            self.statusBar().showMessage(
+                f"⚠  Connexion perdue — reconnexion en cours…")
 
     def _on_pressure(self, pressure: float):
         self.gauge.setValue(pressure)
@@ -984,7 +1024,7 @@ if __name__ == '__main__':
 
     STYLE = build_style(MONO_FONT, SANS_FONT)
 
-    e = AlicatGui(IP='10.0.1.101', zmq_port=5561)
+    e = AlicatGui(IP='10.0.8.103', zmq_port=5561)
     e.setMinimumSize(560, 360)
     e.show()
     appli.exec()
