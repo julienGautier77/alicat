@@ -713,7 +713,7 @@ class AlicatGui(QMainWindow):
     _zmq_setpoint_signal = QtCore.pyqtSignal(float)
 
     def __init__(self, port='com1', zmq_port=5560,
-                 name='Étoile Gas Control', parent=None):
+                 name='Étoile Gas Control', max_val=80, parent=None):
         super().__init__(parent)
         p = pathlib.Path(__file__)
         sepa = os.sep
@@ -800,7 +800,7 @@ class AlicatGui(QMainWindow):
         # -- Gauge (gauche, centrée verticalement) --
         gauge_col = QVBoxLayout()
         gauge_col.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-        self.gauge = PressureGauge(max_val=80)
+        self.gauge = PressureGauge(max_val=max_val)
         gauge_col.addWidget(self.gauge)
 
         hint = QLabel("drag to set")
